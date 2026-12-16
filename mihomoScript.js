@@ -70,6 +70,7 @@ const ruleOptionsEnable = {
   代理IPV6优先: false, // 是否将订阅节点统一为 IPv6 优先（与“代理IPV4优先”同时开启时不生效）
   链式代理: false, // 是否启用链式代理（自定义节点作为落地节点，经“链式中转”策略组中转）
   绕过局域网域名: true, // 是否显式绕过 .home.arpa / .local / .localdomain 局域网域名
+  绕过局域网IP: true, // 是否在 TUN 路由层排除常见内网/Docker 私有网段（10/8、172.16/12、192.168/16、fc00::/7 等）
   绕过Tailscale: true, // 是否绕过 Tailscale 官方域名、MagicDNS、虚拟网段及虚拟网卡
   绕过自定义域名: true, // 是否绕过自定义直连域名（不走 fake-ip、直连 DNS、最高优先级直连）
   启用域名嗅探: true, // 是否启用 sniffer 域名嗅探（提升 TUN/纯 IP 场景下的分流准确度）
@@ -83,6 +84,16 @@ const lanBypassRules = [
   'DOMAIN-SUFFIX,home.arpa,DIRECT',
   'DOMAIN-SUFFIX,local,DIRECT',
   'DOMAIN-SUFFIX,localdomain,DIRECT',
+];
+
+// 常见局域网与容器（Docker 等）私有网段，用于 TUN 路由层排除（不含 198.18.0.0/15 Fake-IP 与 127.0.0.0/8 回环）
+const lanExcludeCidrs = [
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '169.254.0.0/16',
+  'fc00::/7',
+  'fe80::/10',
 ];
 
 // Tailscale MagicDNS（100.100.100.100）与兜底 DNS
@@ -111,9 +122,19 @@ const tailscaleBypassRules = [
 // 自定义绕过域名列表（Mihomo 域名通配格式：'+.example.com' 匹配根域及所有子域，'example.com' 精确匹配）
 const customBypassDomains = ['+.nas.1608038.xyz'];
 
-// 自定义绕过域名解析 DNS（默认使用 system，兼顾内网 Split-DNS 与外网直连解析；
-// 如仅解析公网 DDNS 且希望走国内加密直连 DNS，可改为 ['https://dns.alidns.com/dns-query#DIRECT', 'https://doh.pub/dns-query#DIRECT']）
+// 自定义绕过域名默认解析 DNS（未被 customBypassDnsPolicy 单独指定的域名使用此项）
 const customBypassDNS = 'system';
+
+// 自定义绕过域名专属 DNS 策略（按域名覆盖 customBypassDNS；实现 Split-Horizon 并发解析：
+// 在家优先由局域网 AdGuard Home 192.168.1.10#DIRECT 返回内网 IP，出门不可达时由国内加密 DoH 返回公网 IP）
+// 提示：如在 AdGuard Home 额外监听非 53 端口（如 5353），可改为 '192.168.1.10:5353#DIRECT' 以彻底避免外部同网段冲突
+const customBypassDnsPolicy = {
+  '+.nas.1608038.xyz': [
+    '192.168.1.10#DIRECT',
+    'https://dns.alidns.com/dns-query#DIRECT',
+    'https://doh.pub/dns-query#DIRECT',
+  ],
+};
 
 // 可选：自定义绕过域名对应的固定 IP/网段（如 '192.168.1.100/32' 或 '192.168.1.0/24'）
 // Mihomo TUN 工作在三层（IP 层）不支持按域名排除路由；若目标为固定 IP/网段，填入此处可在 TUN 路由层彻底绕过
@@ -2218,7 +2239,10 @@ function buildDnsAndHostsConfig(config, filteredProxies) {
         '+.tailscale.io': chinaDNS,
       }),
       ...(ruleOptionsEnable.绕过自定义域名
-        ? Object.fromEntries(customBypassDomains.map((domain) => [domain, customBypassDNS]))
+        ? {
+            ...Object.fromEntries(customBypassDomains.map((domain) => [domain, customBypassDNS])),
+            ...customBypassDnsPolicy,
+          }
         : {}),
       'rule-set:private': 'system',
       'rule-set:douyin': ['180.184.1.1#DIRECT', '180.184.2.2#DIRECT'],
@@ -2359,8 +2383,11 @@ function main(config) {
   };
 
   const tunExcludeCidrs = [
-    ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeCidrs : []),
-    ...(ruleOptionsEnable.绕过自定义域名 ? customBypassExcludeCidrs : []),
+    ...new Set([
+      ...(ruleOptionsEnable.绕过局域网IP ? lanExcludeCidrs : []),
+      ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeCidrs : []),
+      ...(ruleOptionsEnable.绕过自定义域名 ? customBypassExcludeCidrs : []),
+    ]),
   ];
 
   newConfig['tun'] = {
