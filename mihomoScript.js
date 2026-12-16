@@ -71,6 +71,7 @@ const ruleOptionsEnable = {
   链式代理: false, // 是否启用链式代理（自定义节点作为落地节点，经“链式中转”策略组中转）
   绕过局域网域名: true, // 是否显式绕过 .home.arpa / .local / .localdomain 局域网域名
   绕过Tailscale: true, // 是否绕过 Tailscale 官方域名、MagicDNS、虚拟网段及虚拟网卡
+  绕过自定义域名: true, // 是否绕过自定义直连域名（不走 fake-ip、直连 DNS、最高优先级直连）
   启用域名嗅探: true, // 是否启用 sniffer 域名嗅探（提升 TUN/纯 IP 场景下的分流准确度）
 };
 
@@ -105,6 +106,27 @@ const tailscaleBypassRules = [
   'PROCESS-NAME,tailscaled.exe,DIRECT',
   'PROCESS-NAME,tailscale-ipn.exe,DIRECT',
   'PROCESS-NAME,Tailscale,DIRECT',
+];
+
+// 自定义绕过域名列表（Mihomo 域名通配格式：'+.example.com' 匹配根域及所有子域，'example.com' 精确匹配）
+const customBypassDomains = ['+.nas.1608038.xyz'];
+
+// 自定义绕过域名解析 DNS（默认使用 system，兼顾内网 Split-DNS 与外网直连解析；
+// 如仅解析公网 DDNS 且希望走国内加密直连 DNS，可改为 ['https://dns.alidns.com/dns-query#DIRECT', 'https://doh.pub/dns-query#DIRECT']）
+const customBypassDNS = 'system';
+
+// 可选：自定义绕过域名对应的固定 IP/网段（如 '192.168.1.100/32' 或 '192.168.1.0/24'）
+// Mihomo TUN 工作在三层（IP 层）不支持按域名排除路由；若目标为固定 IP/网段，填入此处可在 TUN 路由层彻底绕过
+const customBypassExcludeCidrs = [];
+
+// 由自定义绕过域名与固定网段生成的最高优先级直连规则
+const customBypassRules = [
+  ...customBypassDomains.map((pattern) => {
+    if (pattern.startsWith('+.')) return `DOMAIN-SUFFIX,${pattern.slice(2)},DIRECT`;
+    if (pattern.startsWith('.') || pattern.includes('*')) return `DOMAIN-WILDCARD,${pattern},DIRECT`;
+    return `DOMAIN,${pattern},DIRECT`;
+  }),
+  ...customBypassExcludeCidrs.map((cidr) => `${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},DIRECT,no-resolve`),
 ];
 
 // 定义前置规则
@@ -2169,6 +2191,7 @@ function buildDnsAndHostsConfig(config, filteredProxies) {
     'fake-ip-filter': [
       ...(ruleOptionsEnable.绕过局域网域名 ? ['+.home.arpa', '+.local', '+.localdomain'] : []),
       ...(ruleOptionsEnable.绕过Tailscale ? ['+.ts.net', '+.tailscale.com', '+.tailscale.io'] : []),
+      ...(ruleOptionsEnable.绕过自定义域名 ? customBypassDomains : []),
       'rule-set:private',
       'rule-set:fakeip_filter',
       'rule-set:cn',
@@ -2193,6 +2216,9 @@ function buildDnsAndHostsConfig(config, filteredProxies) {
         '+.tailscale.com': chinaDNS,
         '+.tailscale.io': chinaDNS,
       }),
+      ...(ruleOptionsEnable.绕过自定义域名
+        ? Object.fromEntries(customBypassDomains.map((domain) => [domain, customBypassDNS]))
+        : {}),
       'rule-set:private': 'system',
       'rule-set:douyin': ['180.184.1.1#DIRECT', '180.184.2.2#DIRECT'],
       'rule-set:cn': chinaDNS,
@@ -2254,6 +2280,7 @@ function main(config) {
   newConfig['rules'] = [
     ...(ruleOptionsEnable.绕过局域网域名 ? lanBypassRules : []),
     ...(ruleOptionsEnable.绕过Tailscale ? tailscaleBypassRules : []),
+    ...(ruleOptionsEnable.绕过自定义域名 ? customBypassRules : []),
     ...priorityRules,
     ...prefixRules,
     ...(ruleOptionsEnable.屏蔽代理QUIC流量 ? blockForeignQuic : []),
@@ -2288,6 +2315,7 @@ function main(config) {
         '+.push.apple.com',
         ...(ruleOptionsEnable.绕过局域网域名 ? ['+.home.arpa', '+.local', '+.localdomain'] : []),
         ...(ruleOptionsEnable.绕过Tailscale ? ['+.ts.net', '+.tailscale.com', '+.tailscale.io'] : []),
+        // 注意：故意不将 customBypassDomains 加入 skip-domain，避免纯 IP 流量经 TUN 时丢弃嗅探到的 SNI/Host 导致无法命中直连规则
       ],
       'skip-dst-address': [
         '10.0.0.0/8',
@@ -2296,6 +2324,7 @@ function main(config) {
         '192.168.0.0/16',
         'fc00::/7',
         ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeCidrs : []),
+        ...(ruleOptionsEnable.绕过自定义域名 ? customBypassExcludeCidrs : []),
       ],
     };
   }
@@ -2328,6 +2357,11 @@ function main(config) {
     interval: 360,
   };
 
+  const tunExcludeCidrs = [
+    ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeCidrs : []),
+    ...(ruleOptionsEnable.绕过自定义域名 ? customBypassExcludeCidrs : []),
+  ];
+
   newConfig['tun'] = {
     enable: true,
     stack: 'mips',
@@ -2341,7 +2375,9 @@ function main(config) {
       // 排除 Tailscale 虚拟网卡（Linux: tailscale0 / Windows: Tailscale）与虚拟网段
       // Android (Bettbox) 如需按应用绕过，可额外添加 'exclude-package': ['com.tailscale.ipn']
       'exclude-interface': tailscaleExcludeInterfaces,
-      'route-exclude-address': tailscaleExcludeCidrs,
+    }),
+    ...(tunExcludeCidrs.length > 0 && {
+      'route-exclude-address': tunExcludeCidrs,
     }),
   };
 
