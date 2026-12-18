@@ -72,6 +72,7 @@ const ruleOptionsEnable = {
   绕过局域网域名: true, // 是否显式绕过 .home.arpa / .local / .localdomain 局域网域名
   绕过局域网IP: true, // 是否在 TUN 路由层排除常见内网/Docker 私有网段（10/8、172.16/12、192.168/16、fc00::/7 等）
   绕过Tailscale: true, // 是否绕过 Tailscale 官方域名、MagicDNS、虚拟网段及虚拟网卡
+  绕过Waydroid: true, // 是否绕过 Waydroid 容器网段及虚拟网卡
   绕过自定义域名: true, // 是否绕过自定义直连域名（不走 fake-ip、直连 DNS、最高优先级直连）
   启用域名嗅探: true, // 是否启用 sniffer 域名嗅探（提升 TUN/纯 IP 场景下的分流准确度）
 };
@@ -118,6 +119,20 @@ const tailscaleBypassRules = [
   'PROCESS-NAME,tailscale-ipn.exe,DIRECT',
   'PROCESS-NAME,Tailscale,DIRECT',
 ];
+
+// Waydroid 虚拟网卡名（默认桥接网卡 waydroid0；若在 /var/lib/waydroid/lxc/waydroid/config 中自定义了 lxc.net.0.link 或固定了 lxc.net.0.veth.pair，可在此追加）
+// 注意：不写入 veth* 等通配符，避免 Linux ip rule 不支持通配及误排除 Docker/Podman 容器网卡
+const waydroidExcludeInterfaces = ['waydroid0'];
+
+// Waydroid 容器虚拟网段（官方默认 192.168.240.0/24，部分旧版/Anbox 衍生配置使用 192.168.250.0/24；若自定义了 LXC_NETWORK 或 IPv6 网段可在此追加）
+const waydroidExcludeCidrs = ['192.168.240.0/24', '192.168.250.0/24'];
+
+// 由 Waydroid 虚拟网段生成的双向直连规则（覆盖源地址与目标地址，兜底非 TUN 排除路径或代理端口流量）
+// 注意：SRC-IP-CIDR 同时支持 IPv4/IPv6 且不接受 no-resolve 参数
+const waydroidBypassRules = waydroidExcludeCidrs.flatMap((cidr) => [
+  `SRC-IP-CIDR,${cidr},DIRECT`,
+  `${cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'},${cidr},DIRECT,no-resolve`,
+]);
 
 // 自定义绕过域名列表（Mihomo 域名通配格式：'+.example.com' 匹配根域及所有子域，'example.com' 精确匹配）
 const customBypassDomains = ['+.nas.1608038.xyz'];
@@ -2305,6 +2320,7 @@ function main(config) {
   newConfig['rules'] = [
     ...(ruleOptionsEnable.绕过局域网域名 ? lanBypassRules : []),
     ...(ruleOptionsEnable.绕过Tailscale ? tailscaleBypassRules : []),
+    ...(ruleOptionsEnable.绕过Waydroid ? waydroidBypassRules : []),
     ...(ruleOptionsEnable.绕过自定义域名 ? customBypassRules : []),
     ...priorityRules,
     ...prefixRules,
@@ -2318,6 +2334,12 @@ function main(config) {
   ];
 
   if (ruleOptionsEnable.启用域名嗅探) {
+    const snifferSkipSrcCidrs = [
+      ...new Set([
+        ...(ruleOptionsEnable.绕过Waydroid ? waydroidExcludeCidrs : []),
+      ]),
+    ];
+
     newConfig['sniffer'] = {
       enable: true,
       'force-dns-mapping': true,
@@ -2342,14 +2364,20 @@ function main(config) {
         ...(ruleOptionsEnable.绕过Tailscale ? ['+.ts.net', '+.tailscale.com', '+.tailscale.io'] : []),
         // 注意：故意不将 customBypassDomains 加入 skip-domain，避免纯 IP 流量经 TUN 时丢弃嗅探到的 SNI/Host 导致无法命中直连规则
       ],
+      ...(snifferSkipSrcCidrs.length > 0 && {
+        'skip-src-address': snifferSkipSrcCidrs,
+      }),
       'skip-dst-address': [
-        '10.0.0.0/8',
-        '127.0.0.0/8',
-        '172.16.0.0/12',
-        '192.168.0.0/16',
-        'fc00::/7',
-        ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeCidrs : []),
-        ...(ruleOptionsEnable.绕过自定义域名 ? customBypassExcludeCidrs : []),
+        ...new Set([
+          '10.0.0.0/8',
+          '127.0.0.0/8',
+          '172.16.0.0/12',
+          '192.168.0.0/16',
+          'fc00::/7',
+          ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeCidrs : []),
+          ...(ruleOptionsEnable.绕过Waydroid ? waydroidExcludeCidrs : []),
+          ...(ruleOptionsEnable.绕过自定义域名 ? customBypassExcludeCidrs : []),
+        ]),
       ],
     };
   }
@@ -2382,10 +2410,18 @@ function main(config) {
     interval: 360,
   };
 
+  const tunExcludeInterfaces = [
+    ...new Set([
+      ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeInterfaces : []),
+      ...(ruleOptionsEnable.绕过Waydroid ? waydroidExcludeInterfaces : []),
+    ]),
+  ];
+
   const tunExcludeCidrs = [
     ...new Set([
       ...(ruleOptionsEnable.绕过局域网IP ? lanExcludeCidrs : []),
       ...(ruleOptionsEnable.绕过Tailscale ? tailscaleExcludeCidrs : []),
+      ...(ruleOptionsEnable.绕过Waydroid ? waydroidExcludeCidrs : []),
       ...(ruleOptionsEnable.绕过自定义域名 ? customBypassExcludeCidrs : []),
     ]),
   ];
@@ -2399,10 +2435,10 @@ function main(config) {
     'auto-detect-interface': true,
     'congestion-controller': 'bbr3',
     'dns-hijack': ['any:53', 'tcp://any:53'],
-    ...(ruleOptionsEnable.绕过Tailscale && {
-      // 排除 Tailscale 虚拟网卡（Linux: tailscale0 / Windows: Tailscale）与虚拟网段
+    ...(tunExcludeInterfaces.length > 0 && {
+      // 排除虚拟网卡（如 Tailscale: tailscale0 / Tailscale，Waydroid: waydroid0）
       // Android (Bettbox) 如需按应用绕过，可额外添加 'exclude-package': ['com.tailscale.ipn']
-      'exclude-interface': tailscaleExcludeInterfaces,
+      'exclude-interface': tunExcludeInterfaces,
     }),
     ...(tunExcludeCidrs.length > 0 && {
       'route-exclude-address': tunExcludeCidrs,
